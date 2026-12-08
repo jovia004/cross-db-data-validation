@@ -87,7 +87,7 @@ def _build_section_data(section: dict[str, Any]) -> dict[str, Any]:
     if not all_diffs and not missing and not (detail_missing or detail_extra or pay_missing or pay_extra):
         notes.append("No differences detected for this invoice.")
     if has_converted_tz:
-        notes.append("(*) The Primary value marked with * is the datetime converted from company timezone to UTC for comparison.")
+        notes.append("(*) The Primary value marked with * is the datetime converted from Australia/Sydney to UTC for comparison.")
     type_mismatches = [r for r in rows if r["difference_type"] == "type_mismatch"]
     if type_mismatches:
         notes.append(

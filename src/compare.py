@@ -13,9 +13,10 @@ pass in the fetched lists.
   OriginalOrderId) are treated as equivalent; numeric pairs that are equal (e.g. 18.9 vs 18.9000)
   are treated as equivalent; UUIDs that differ only by casing (e.g. B76CC2C5-... vs b76cc2c5-...)
   are treated as equivalent; only other differences are reported.
-- Company-timezone datetimes: Invoice.UpdatedOn and Payment.CreatedOn, Payment.UpdatedOn
-  are stored in company timezone in SQL and in UTC in PG. When company_timezones is provided,
-  Primary values are converted to UTC before comparison.
+- Company-timezone datetimes: Invoice.UpdatedOn, Invoice.PickupTime and
+  Payment.CreatedOn, Payment.UpdatedOn are stored in Australia/Sydney time in SQL
+  and in UTC in PG. Primary values are converted from Australia/Sydney to UTC
+  before comparison.
 - Matching: by invoice GUID; detail items and payments grouped by invoice GUID,
   then rows matched by business key when configured. Extra rows (in shadow only)
   and missing rows (in primary only) are noted as differences and included in
@@ -35,27 +36,9 @@ from zoneinfo import ZoneInfo
 
 from deepdiff import DeepDiff
 
-# SQL Server / Windows return names like "AUS Eastern Standard Time"; ZoneInfo needs IANA (e.g. Australia/Sydney)
-WINDOWS_TO_IANA = {
-    "AUS Eastern Standard Time": "Australia/Sydney",
-    "Australia/Sydney": "Australia/Sydney",  # already IANA
-    "Singapore Standard Time": "Asia/Singapore",
-    "E. Australia Standard Time": "Australia/Brisbane",
-    "AUS Central Standard Time": "Australia/Darwin",
-    "W. Australia Standard Time": "Australia/Perth",
-    "Tasmania Standard Time": "Australia/Hobart",
-    "UTC": "UTC",
-    "GMT Standard Time": "Europe/London",
-    "Central European Standard Time": "Europe/Paris",
-    "E. Europe Standard Time": "Europe/Bucharest",
-    "W. Europe Standard Time": "Europe/Berlin",
-    "US Eastern Standard Time": "America/New_York",
-    "Central Standard Time": "America/Chicago",
-    "Mountain Standard Time": "America/Denver",
-    "Pacific Standard Time": "America/Los_Angeles",
-}
-
 logger = logging.getLogger(__name__)
+
+PRIMARY_TIMEZONE = ZoneInfo("Australia/Sydney")
 
 DIFFERENCE_TYPES = ("values_changed", "only_in_primary", "only_in_shadow", "type_mismatch")
 
@@ -234,33 +217,6 @@ def _datetimes_near_equal(a: Any, b: Any, tolerance_seconds: float = 5.0) -> boo
     return abs((dt_a - dt_b).total_seconds()) <= tolerance_seconds
 
 
-def _is_iana_name(name: str) -> bool:
-    """True if name is a valid IANA timezone (e.g. Australia/Sydney) so ZoneInfo can use it."""
-    if not name or "/" not in name:
-        return False
-    try:
-        ZoneInfo(name)
-        return True
-    except Exception:
-        return False
-
-
-def _get_company_tz(company_id: Any, company_timezones: dict[Any, str]) -> Optional[str]:
-    """Resolve timezone for company_id; try exact key and str/int so DB type mismatch doesn't skip conversion."""
-    if company_id is None:
-        return None
-    tz = company_timezones.get(company_id)
-    if tz:
-        return tz
-    tz = company_timezones.get(str(company_id))
-    if tz:
-        return tz
-    try:
-        tz = company_timezones.get(int(company_id))
-    except (TypeError, ValueError):
-        pass
-    return tz or None
-
 
 def _row_get(row: dict[str, Any], col: str) -> Any:
     """Get value from row by column name, case-insensitive (SQL Server may return different casing)."""
@@ -271,45 +227,23 @@ def _row_get(row: dict[str, Any], col: str) -> Any:
     return row.get(key) if key else None
 
 
-def _convert_company_tz_columns_to_utc(
+def _convert_sydney_tz_columns_to_utc(
     row: dict[str, Any],
     column_names: list[str],
-    company_id: Any,
-    company_timezones: dict[Any, str],
 ) -> dict[str, Any]:
     """
-    Return a copy of row with the given datetime columns converted from company local time to UTC.
-    SQL Server stores these in company timezone; PostgreSQL stores UTC. If company_id not in
-    company_timezones, returns a shallow copy unchanged.
-    We always treat the stored value as company-local wall time (even if DB driver attached +00:00).
+    Return a copy of row with the given datetime columns converted from Australia/Sydney to UTC.
+    SQL Server stores these in Sydney time; PostgreSQL stores UTC.
+    We always treat the stored value as Sydney wall time (even if DB driver attached +00:00).
     """
     out = deepcopy(row)
-    tz_str = _get_company_tz(company_id, company_timezones)
-    if not tz_str:
-        return out
-    tz_str = (tz_str or "").strip()
-    # SQL Server returns Windows names (e.g. "AUS Eastern Standard Time"); ZoneInfo needs IANA (e.g. "Australia/Sydney")
-    iana = WINDOWS_TO_IANA.get(tz_str) or (tz_str if _is_iana_name(tz_str) else None)
-    if not iana:
-        logger.warning(
-            "Unknown company timezone %r (not IANA and not in Windows mapping). Skipping conversion. Add to WINDOWS_TO_IANA in compare.py.",
-            tz_str,
-        )
-        return out
-    try:
-        tz = ZoneInfo(iana)
-    except Exception as e:
-        logger.warning("ZoneInfo(%r) failed: %s. Skipping company TZ conversion.", iana, e)
-        return out
     for col in column_names:
         val = _row_get(out, col)
         dt = _parse_datetime(val)
         if dt is None:
             continue
-        # Always treat as company-local wall time: strip tzinfo then localize (SQL may return +00:00 but value is company TZ)
         naive = dt.replace(tzinfo=None) if dt.tzinfo else dt
-        utc_dt = naive.replace(tzinfo=tz).astimezone(timezone.utc)
-        # Set under the key that exists in the row (for consistency) and under col so row_to_mapped_dict finds it
+        utc_dt = naive.replace(tzinfo=PRIMARY_TIMEZONE).astimezone(timezone.utc)
         row_key = next((k for k in out if str(k).lower() == col.lower()), col)
         out[row_key] = utc_dt
         if row_key != col:
@@ -507,13 +441,12 @@ def compare_invoice_sections(
     shadow_invoices: list[dict[str, Any]],
     shadow_items: list[dict[str, Any]],
     shadow_payments: list[dict[str, Any]],
-    company_timezones: Optional[dict[Any, str]] = None,
 ) -> list[dict[str, Any]]:
     """
     For each primary invoice, find matching shadow by GUID; compare all three tables
-    using pre-extracted data (no DB connections). Optional company_timezones (company_id -> timezone
-    string) is used to convert Primary company-local datetimes (Invoice.UpdatedOn, Payment.CreatedOn,
-    Payment.UpdatedOn) to UTC before comparing with Shadow (which stores UTC). Returns list of section dicts, each with:
+    using pre-extracted data (no DB connections). Primary datetime columns defined in
+    COMPANY_TZ_DATETIME_COLUMNS are converted from Australia/Sydney to UTC before
+    comparing with Shadow (which stores UTC). Returns list of section dicts, each with:
     - invoice_guid, primary_invoice, shadow_invoice
     - invoice_diffs, detail_diffs, payment_diffs (list of (field, primary_val, shadow_val, diff_type))
     - missing_in_shadow (bool)
@@ -546,16 +479,6 @@ def compare_invoice_sections(
         pay_cfg.get("skipped_columns"),
     )
     pay_bk = pay_cfg.get("business_key") or {}
-    company_timezones = company_timezones or {}
-    company_col = next(
-        (c.get("primary") for c in inv_cfg.get("columns", []) if c.get("shadow") == "company_id"),
-        "Company",
-    )
-
-    def _company_id_from_inv(inv: dict[str, Any]) -> Any:
-        """Get company ID from invoice row; key may be Company or company depending on DB driver."""
-        key = next((k for k in inv if str(k).lower() == company_col.lower()), None)
-        return inv.get(key) if key else None
 
     inv_tz_cols = COMPANY_TZ_DATETIME_COLUMNS.get("invoice", [])
     pay_tz_cols = COMPANY_TZ_DATETIME_COLUMNS.get("payment_transaction", [])
@@ -616,28 +539,9 @@ def compare_invoice_sections(
             guid_str = _norm_guid(guid)
             shadow_inv = shadow_inv_by_guid.get(guid_str)
 
-        company_id = _company_id_from_inv(inv)
-        tz_applied_for_this_invoice = _get_company_tz(company_id, company_timezones) is not None
-        if tz_applied_for_this_invoice:
-            logger.debug(
-                "Converting company TZ to UTC for invoice %s (company_id=%s, timezone=%s).",
-                inv.get("InvoiceId"),
-                company_id,
-                company_timezones.get(company_id),
-            )
-        if company_timezones and not tz_applied_for_this_invoice and company_id is not None:
-            logger.debug(
-                "No timezone for company ID %s (map keys: %s); skipping company TZ conversion for invoice %s.",
-                company_id,
-                list(company_timezones.keys()),
-                inv.get("InvoiceId"),
-            )
-        inv_primary = (
-            _convert_company_tz_columns_to_utc(inv, inv_tz_cols, company_id, company_timezones)
-            if company_timezones else inv
-        )
+        inv_primary = _convert_sydney_tz_columns_to_utc(inv, inv_tz_cols)
 
-        # Invoice-level comparison (Primary datetimes in company TZ converted to UTC when company_timezones provided)
+        # Invoice-level comparison (Primary datetimes converted from Sydney to UTC)
         invoice_diffs = compare_rows(inv_primary, shadow_inv, inv_cols, "Invoice") if inv_cols else []
 
         # Detail items: match by invoice GUID (already grouped), then by business key (or by parent+extras when configured)
@@ -778,10 +682,7 @@ def compare_invoice_sections(
                     payment_rows_missing_in_shadow += 1
                     if pk is not None:
                         payment_row_keys_only_in_primary.append(pk)
-                pr_primary = (
-                    _convert_company_tz_columns_to_utc(pr, pay_tz_cols, company_id, company_timezones)
-                    if company_timezones else pr
-                )
+                pr_primary = _convert_sydney_tz_columns_to_utc(pr, pay_tz_cols)
                 payment_diffs.extend(
                     compare_rows(pr_primary, sr, pay_cols, "Payment transaction") if pay_cols else []
                 )
@@ -801,10 +702,7 @@ def compare_invoice_sections(
                 sr = shadow_pay_list[i] if i < len(shadow_pay_list) else None
                 if sr is None:
                     payment_rows_missing_in_shadow += 1
-                pr_primary = (
-                    _convert_company_tz_columns_to_utc(pr, pay_tz_cols, company_id, company_timezones)
-                    if company_timezones else pr
-                )
+                pr_primary = _convert_sydney_tz_columns_to_utc(pr, pay_tz_cols)
                 payment_diffs.extend(compare_rows(pr_primary, sr, pay_cols, "Payment transaction") if pay_cols else [])
             if len(shadow_pay_list) > len(prim_pay_list):
                 payment_rows_extra_in_shadow = len(shadow_pay_list) - len(prim_pay_list)
@@ -817,7 +715,7 @@ def compare_invoice_sections(
             "detail_diffs": detail_diffs,
             "payment_diffs": payment_diffs,
             "missing_in_shadow": shadow_inv is None,
-            "company_tz_conversion_applied": tz_applied_for_this_invoice,
+            "company_tz_conversion_applied": True,
             "detail_rows_missing_in_shadow": detail_rows_missing_in_shadow,
             "detail_rows_extra_in_shadow": detail_rows_extra_in_shadow,
             "detail_row_keys_only_in_primary": detail_row_keys_only_in_primary,

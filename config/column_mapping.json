@@ -2,11 +2,6 @@
   "environment": "test",
   "sample_count": 100,
   "invoice_date_column": "CreatedOn",
-  "company_timezone": {
-    "primary_table": "company",
-    "primary_id_column": "companyid",
-    "timezone_column": "timezone"
-  },
   "tables": {
     "invoice": {
       "primary_table": "Invoice",
@@ -480,11 +475,15 @@
         "primary": "UniqueId",
         "shadow": "unique_id"
       },
-      "skipped_columns": ["PaymentTransactionId"],
+      "skipped_columns": ["PaymentTransactionId", "IsNegativeCreditAccount"],
       "columns": [
         {
           "primary": "PaymentTransactionId",
           "shadow": "payment_transaction_id"
+        },
+        {
+          "primary": "payment_transaction_guid",
+          "shadow": "UniqueId"
         },
         {
           "primary": "Amount",
