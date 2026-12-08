@@ -72,7 +72,7 @@ def run(
 
     # Fetch from Primary (filtered by invoice_ids or on_or_after_date when provided)
     try:
-        primary_invoices, primary_details, primary_payments, company_timezones = fetch_primary_data(
+        primary_invoices, primary_details, primary_payments = fetch_primary_data(
             primary_conf, mapping, invoice_ids=invoice_ids, on_or_after_date=on_or_after_date
         )
     except Exception as e:
@@ -115,7 +115,7 @@ def run(
         )
         sys.exit(1)
 
-    # Compare (company_timezones used to convert Primary company-local datetimes to UTC for Invoice.UpdatedOn, Payment.CreatedOnUtc, Payment.UpdatedOn)
+    # Compare (Primary datetimes in Australia/Sydney are converted to UTC before comparison with Shadow)
     logger.info("Comparing data for %s invoices.", len(primary_invoices))
     sections = compare_invoice_sections(
         mapping,
@@ -125,7 +125,6 @@ def run(
         shadow_invoices,
         shadow_items,
         shadow_payments,
-        company_timezones=company_timezones,
     )
 
     for s in sections:
